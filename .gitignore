@@ -1,0 +1,6 @@
+*.so
+src/main/mrcoordinator
+src/main/mrworker
+src/main/mrsequential
+src/core/mr-tmp-*/
+.run/

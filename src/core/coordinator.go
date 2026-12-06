@@ -1,0 +1,228 @@
+package core
+
+import (
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/rpc"
+	"os"
+	"sync"
+	"time"
+)
+
+type Coordinator struct {
+	inputFiles []string
+	nReduce    int
+
+	mapTasks    []MapTask
+	reduceTasks []ReduceTask
+
+	numMapSentToWorkers    int // number of map tasks sent to some worker
+	numReduceSentToWorkers int // number of reduce tasks sent to some worker
+
+	allMapComplete    bool
+	allReduceComplete bool
+
+	mutex sync.Mutex
+}
+
+func (c *Coordinator) NotifyMapComplete(mapTask *MapTask, reply *NotifyCompleteReply) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	mapTask.Status = Finished
+	c.mapTasks[mapTask.TaskIndex] = *mapTask
+
+	return nil
+}
+
+func (c *Coordinator) NotifyReduceComplete(reduceTask *ReduceTask, reply *NotifyCompleteReply) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	reduceTask.Status = Finished
+	c.reduceTasks[reduceTask.TaskIndex] = *reduceTask
+
+	return nil
+}
+
+func (c *Coordinator) RequestMapTask(args *MapTaskRequest, reply *MapTaskRequestReply) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	// send an unsent map task to a worker
+	if c.numMapSentToWorkers < len(c.inputFiles) {
+		mapTask := c.mapTasks[c.numMapSentToWorkers]
+
+		mapTask.TaskIndex = c.numMapSentToWorkers
+		mapTask.Status = Assigned
+		mapTask.TimeStamp = time.Now()
+
+		c.mapTasks[c.numMapSentToWorkers] = mapTask
+
+		reply.Type = Map
+		reply.MapTask = mapTask
+
+		c.numMapSentToWorkers++
+		return nil
+	}
+
+	// check if all the map tasks are completed
+	for index, mapTask := range c.mapTasks {
+		if mapTask.Status != Finished {
+
+			// if the map task has not been completed in 10 seconds, send it again
+			if time.Since(mapTask.TimeStamp) > 10*time.Second {
+				mapTask := c.mapTasks[index]
+
+				mapTask.TaskIndex = index
+				mapTask.Status = Assigned
+				mapTask.TimeStamp = time.Now()
+
+				c.mapTasks[index] = mapTask
+
+				reply.Type = Map
+				reply.MapTask = mapTask
+				return nil
+			} else {
+				reply.Type = Wait
+				return nil
+			}
+		}
+	}
+
+	c.allMapComplete = true
+	reply.Type = Reduce
+	return nil
+}
+
+func (c *Coordinator) RequestReduceTask(args *ReduceTaskRequest, reply *ReduceTaskRequestReply) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if !c.allMapComplete {
+		reply.Type = Wait
+		return nil
+	}
+
+	// send an unsent reduce task to a worker
+	if c.numReduceSentToWorkers < c.nReduce {
+		reduceTask := c.reduceTasks[c.numReduceSentToWorkers]
+
+		reduceTask.TaskIndex = c.numReduceSentToWorkers
+		reduceTask.Status = Assigned
+		reduceTask.TimeStamp = time.Now()
+
+		c.reduceTasks[c.numReduceSentToWorkers] = reduceTask
+
+		reply.Type = Reduce
+		reply.ReduceTask = reduceTask
+
+		c.numReduceSentToWorkers++
+		return nil
+	}
+
+	// check if all the reduce tasks are completed
+	for index, reduceTask := range c.reduceTasks {
+		if reduceTask.Status != Finished {
+
+			// if the reduce task has not been completed in 10 seconds, send it again
+			if time.Since(reduceTask.TimeStamp) > 10*time.Second {
+				reduceTask := c.reduceTasks[index]
+
+				reduceTask.TaskIndex = index
+				reduceTask.Status = Assigned
+				reduceTask.TimeStamp = time.Now()
+
+				c.reduceTasks[index] = reduceTask
+
+				reply.Type = Reduce
+				reply.ReduceTask = reduceTask
+				return nil
+			} else {
+				reply.Type = Wait
+				return nil
+			}
+		}
+	}
+
+	c.allReduceComplete = true
+	reply.Type = Exit
+	return nil
+}
+
+// start a thread that listens for RPCs from worker.go
+func (c *Coordinator) server(sockname string) {
+	rpc.Register(c)
+	rpc.HandleHTTP()
+	os.Remove(sockname)
+	l, e := net.Listen("unix", sockname)
+	if e != nil {
+		log.Fatalf("listen error %s: %v", sockname, e)
+	}
+	go http.Serve(l, nil)
+}
+
+// main/mrcoordinator.go calls Done() periodically to find out
+// if the entire job has finished.
+func (c *Coordinator) Done() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	return c.allMapComplete && c.allReduceComplete
+}
+
+// create a Coordinator.
+// main/mrcoordinator.go calls this function.
+// nReduce is the number of reduce tasks to use.
+func MakeCoordinator(sockname string, files []string, nReduce int) *Coordinator {
+	c := Coordinator{
+		inputFiles:             files,
+		nReduce:                nReduce,
+		mapTasks:               make([]MapTask, len(files)),
+		reduceTasks:            make([]ReduceTask, nReduce),
+		numMapSentToWorkers:    0,
+		numReduceSentToWorkers: 0,
+		mutex:                  sync.Mutex{},
+
+		allMapComplete:    false,
+		allReduceComplete: false,
+	}
+
+	// Initialize mapTasks
+	for i := range c.mapTasks {
+		c.mapTasks[i] = MapTask{
+			Status:         Unassigned,
+			TimeStamp:      time.Now(),
+			InputFileIndex: i,
+			InputFile:      files[i], // Assign input file for map task
+			OutputFiles:    nil,      // Output files will be generated after the map task is completed
+			NReduce:        nReduce,
+		}
+	}
+
+	// Initialize reduceTasks
+	for reduceIndex := range c.reduceTasks {
+		c.reduceTasks[reduceIndex] = ReduceTask{
+			Status:     Unassigned,
+			TimeStamp:  time.Now(),
+			Index:      reduceIndex,
+			InputFiles: generateInputFiles(reduceIndex, len(files)), // Input files will be generated by map tasks
+			OutputFile: fmt.Sprintf("mr-out-%d", reduceIndex),       // Output file for reduce task
+		}
+	}
+
+	c.server(sockname)
+	return &c
+}
+
+func generateInputFiles(reduceIndex int, fileCount int) []string {
+	var inputFiles []string
+
+	for mapIndex := 0; mapIndex < fileCount; mapIndex++ {
+		inputFiles = append(inputFiles, fmt.Sprintf("mr-%d-%d", mapIndex, reduceIndex))
+	}
+
+	return inputFiles
+}
